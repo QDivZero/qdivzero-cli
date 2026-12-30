@@ -52,6 +52,7 @@ session during a command, the CLI saves the updated cookies for later invocation
 | `qdivzero models list` | List models |
 | `qdivzero api-keys list\|create\|revoke` | Manage API keys |
 | `qdivzero chat [prompt]` | Chat with a model; interactive REPL without a prompt, one-shot with one; SSE streaming with `--model`/`--max-tokens`/`--temperature`/`--no-stream`/`--list-models` |
+| `qdivzero custom dev <deployment-id> [file]` | Sync local edits with a running Custom Dev deployment |
 | `qdivzero version` | Print CLI and SDK versions |
 
 The global flag `--json` produces machine-readable output for any command.
@@ -84,6 +85,39 @@ qdivzero chat --model <model-id>
 # Machine-readable output
 qdivzero instances list --json
 ```
+
+### Custom Dev
+
+Start a Custom Python deployment in **Dev mode**. In the console, use
+**Connect agent** to get the deployment ID and its Dev token. The CLI
+prompts for the token without echoing it, or reads `QDIV0_DEV_TOKEN` for
+non-interactive use. The Dev token grants permission to replace and run the
+deployment's source; keep it private.
+
+```sh
+# Set DEPLOYMENT_ID to the ID from the console.
+qdivzero custom dev "$DEPLOYMENT_ID"           # watch ./app.py
+qdivzero custom dev "$DEPLOYMENT_ID" local.py  # watch a different local path
+```
+
+If the file is missing, the CLI downloads the active source. If an existing
+file differs, it uploads the local version as soon as the watch starts. Save
+edits to reload the application without rerunning model setup. A rejected
+edit leaves the last working source active; fix the local file and save
+again. If a save conflicts with another client's edit, the watch stops so
+you can reconcile the edits before reconnecting.
+
+To rerun setup on the active remote source, run this in a separate terminal
+after your edits have synced:
+
+```sh
+qdivzero custom dev "$DEPLOYMENT_ID" --force-reload
+```
+
+Forced reload interrupts inference while setup runs. Ctrl+C stops the local
+watch or status polling; the deployment stays running. Interrupting a forced
+reload exits with an error because setup has not been confirmed. Use `--json`
+for newline-delimited JSON progress events.
 
 ## Development
 
