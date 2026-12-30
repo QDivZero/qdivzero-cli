@@ -5,6 +5,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -43,6 +44,9 @@ func checkDevRequest(t *testing.T, r *http.Request, method, path, etag string) {
 	}
 	if r.Header.Get("Cookie") != "" || r.Header.Get("X-Private-Beta-Token") != "" {
 		t.Error("unexpected account credentials")
+	}
+	if r.Header.Get("Content-Type") != "text/plain" {
+		t.Error("expected the Custom Dev content type")
 	}
 	if got := r.Header.Get("If-Match"); got != etag {
 		t.Errorf("If-Match = %q, want %q", got, etag)
@@ -126,6 +130,7 @@ func TestDevUploadsExistingEditsAndStopsOnStaleRevision(t *testing.T) {
 			acceptSource(w, local)
 		case next:
 			checkDevRequest(t, r, http.MethodPut, testSourcePath(), testETag(local))
+			w.Header().Set("Content-Length", "100")
 			w.WriteHeader(http.StatusPreconditionFailed)
 		default:
 			t.Errorf("unexpected upload %q", data)
@@ -250,6 +255,7 @@ func TestDevForceReload(t *testing.T) {
 				}
 				checkDevRequest(t, r, http.MethodGet, testSourcePath()+"/reload", "")
 				if polls.Add(1) == 1 && tt.temporarilyOffline {
+					w.Header().Set("Content-Length", "100")
 					w.WriteHeader(http.StatusServiceUnavailable)
 					return
 				}
@@ -274,6 +280,31 @@ func TestDevForceReload(t *testing.T) {
 	}
 }
 
+func TestDevForceReloadCancellationIsNotSuccess(t *testing.T) {
+	t.Setenv("QDIV0_DEV_TOKEN", devToken)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.URL.Path == testSourcePath():
+			serveSource(w, "active\n")
+		case r.Method == http.MethodPost:
+			w.WriteHeader(http.StatusAccepted)
+			io.WriteString(w, `{"id":"op1","state":"running"}`)
+		default:
+			t.Error("unexpected status request after cancellation")
+			io.WriteString(w, `{"id":"op1","state":"ready"}`)
+		}
+	}))
+	defer server.Close()
+
+	stdout := &cancelOnText{match: `"event":"reloading"`, cancel: cancel}
+	err := runDevCommand(ctx, server.URL, stdout, io.Discard, deploymentID, "--force-reload", "--json")
+	if !errors.Is(err, context.Canceled) || !strings.Contains(err.Error(), "setup was not confirmed") {
+		t.Fatalf("want an unconfirmed reload error, got %v", err)
+	}
+}
+
 func TestDevTokenIsNotForwardedOnRedirect(t *testing.T) {
 	t.Setenv("QDIV0_DEV_TOKEN", devToken)
 	redirected := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -292,10 +323,57 @@ func TestDevTokenIsNotForwardedOnRedirect(t *testing.T) {
 	}
 }
 
+func TestDevTokenIsNotPrintedOnMalformedRedirect(t *testing.T) {
+	t.Setenv("QDIV0_DEV_TOKEN", devToken)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Location", "://"+devToken)
+		w.WriteHeader(http.StatusTemporaryRedirect)
+	}))
+	defer server.Close()
+
+	err := runDevCommand(t.Context(), server.URL, io.Discard, io.Discard, deploymentID, "--force-reload")
+	if err == nil || !strings.Contains(err.Error(), "read active source") {
+		t.Fatalf("want a source read error, got %v", err)
+	}
+	if strings.Contains(err.Error(), devToken) {
+		t.Fatal("Dev token appeared in the error")
+	}
+}
+
+func TestDevRejectionKeepsStatusWithOversizedDiagnostic(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusUnprocessableEntity)
+		io.WriteString(w, strings.Repeat("x", maxSourceBytes+1))
+	}))
+	defer server.Close()
+
+	api := newDevAPI(server.URL, deploymentID, devToken)
+	resp, err := api.request(t.Context(), http.MethodPut, "", testETag("active\n"), []byte("edited\n"))
+	if err != nil || resp.status != http.StatusUnprocessableEntity || len(resp.body) != 0 {
+		t.Fatalf("want status 422 without a diagnostic, got status %d, %d bytes, err = %v", resp.status, len(resp.body), err)
+	}
+}
+
 func TestDevRequiresTokenWithNoninteractiveInput(t *testing.T) {
 	t.Setenv("QDIV0_DEV_TOKEN", "")
 	err := runDevCommand(t.Context(), "", io.Discard, io.Discard, deploymentID)
 	if err == nil || !strings.Contains(err.Error(), "QDIV0_DEV_TOKEN") {
 		t.Fatalf("expected a Dev token error, got %v", err)
+	}
+}
+
+func TestExclusiveDownloadKeepsExistingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "app.py")
+	created, err := writeExclusiveDownload(path, []byte("first\n"))
+	if err != nil || !created {
+		t.Fatalf("first download created = %t, err = %v", created, err)
+	}
+	created, err = writeExclusiveDownload(path, []byte("replacement\n"))
+	if err != nil || created {
+		t.Fatalf("second download created = %t, err = %v", created, err)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil || string(data) != "first\n" {
+		t.Fatalf("existing file = %q, err = %v", data, err)
 	}
 }

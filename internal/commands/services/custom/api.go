@@ -44,29 +44,46 @@ type devResponse struct {
 func (api devAPI) request(ctx context.Context, method, suffix, revision string, source []byte) (devResponse, error) {
 	req, err := http.NewRequestWithContext(ctx, method, api.endpoint+suffix, bytes.NewReader(source))
 	if err != nil {
-		return devResponse{}, err
+		return devResponse{}, api.requestError(ctx, err)
 	}
 	req.Header.Set("Authorization", "Bearer "+api.token)
-	if source != nil {
-		req.Header.Set("Content-Type", "text/plain")
-	}
+	req.Header.Set("Content-Type", "text/plain")
 	if revision != "" {
 		req.Header.Set("If-Match", revision)
 	}
 
 	resp, err := api.client.Do(req)
 	if err != nil {
-		return devResponse{}, err
+		return devResponse{}, api.requestError(ctx, err)
 	}
 	defer resp.Body.Close()
+	result := devResponse{status: resp.StatusCode, etag: resp.Header.Get("ETag")}
+	switch resp.StatusCode {
+	case http.StatusOK, http.StatusAccepted, http.StatusUnprocessableEntity:
+	default:
+		return result, nil
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSourceBytes+1))
+	if err == nil && len(body) > maxSourceBytes {
+		err = errors.New("Dev API response exceeds 1 MiB")
+	}
 	if err != nil {
-		return devResponse{}, err
+		// A rejected edit remains rejected even without a readable diagnostic.
+		if resp.StatusCode == http.StatusUnprocessableEntity && ctx.Err() == nil {
+			return result, nil
+		}
+		return devResponse{}, api.requestError(ctx, err)
 	}
-	if len(body) > maxSourceBytes {
-		return devResponse{}, errors.New("Dev API response exceeds 1 MiB")
+	result.body = body
+	return result, nil
+}
+
+func (api devAPI) requestError(ctx context.Context, err error) error {
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return devResponse{status: resp.StatusCode, etag: resp.Header.Get("ETag"), body: body}, nil
+	// HTTP errors can include untrusted response text, such as a bad redirect.
+	return errors.New(api.safeText(err.Error()))
 }
 
 func sourceRevision(source []byte) string {
@@ -99,13 +116,13 @@ func statusError(operation string, status int) error {
 }
 
 func (api devAPI) safeText(value string) string {
-	value = strings.ReplaceAll(value, api.token, "[redacted]")
-	return strings.TrimSpace(strings.Map(func(r rune) rune {
+	value = strings.Map(func(r rune) rune {
 		if unicode.IsPrint(r) || r == '\n' {
 			return r
 		}
 		return -1
-	}, value))
+	}, value)
+	return strings.TrimSpace(strings.ReplaceAll(value, api.token, "[redacted]"))
 }
 
 type reloadStatus struct {
@@ -138,6 +155,9 @@ func (api devAPI) forceReload(ctx context.Context, out devOutput) error {
 		return err
 	}
 	for {
+		if err := wait(ctx, 2*time.Second); err != nil {
+			return err
+		}
 		result, err := api.request(ctx, http.MethodGet, "/reload", "", nil)
 		if err != nil {
 			return fmt.Errorf("check reload operation: %w", err)
@@ -164,9 +184,6 @@ func (api devAPI) forceReload(ctx context.Context, out devOutput) error {
 			// The worker can be temporarily unavailable while reloading.
 		default:
 			return statusError("check reload operation", result.status)
-		}
-		if err := wait(ctx, 2*time.Second); err != nil {
-			return err
 		}
 	}
 }

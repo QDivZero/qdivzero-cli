@@ -115,8 +115,9 @@ qdivzero custom dev "$DEPLOYMENT_ID" --force-reload
 ```
 
 Forced reload interrupts inference while setup runs. Ctrl+C stops the local
-watch or status polling; the deployment stays running. Use `--json` for
-newline-delimited JSON progress events.
+watch or status polling; the deployment stays running. Interrupting a forced
+reload exits with an error because setup has not been confirmed. Use `--json`
+for newline-delimited JSON progress events.
 
 ## Development
 

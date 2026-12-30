@@ -118,6 +118,32 @@ func downloadIfMissing(path string, source []byte) (bool, error) {
 		if errors.Is(err, os.ErrExist) {
 			return false, nil
 		}
+		// Some filesystems (such as exFAT) support exclusive creation but not
+		// hard links. The fallback still leaves a concurrent file untouched.
+		created, writeErr := writeExclusiveDownload(path, source)
+		if writeErr != nil {
+			return false, errors.Join(err, writeErr)
+		}
+		return created, nil
+	}
+	return true, nil
+}
+
+func writeExclusiveDownload(path string, source []byte) (bool, error) {
+	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
+	if errors.Is(err, os.ErrExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	created, _ := file.Stat()
+	_, writeErr := file.Write(source)
+	closeErr := file.Close()
+	if err := errors.Join(writeErr, closeErr); err != nil {
+		if current, statErr := os.Lstat(path); statErr == nil && created != nil && os.SameFile(created, current) {
+			err = errors.Join(err, os.Remove(path))
+		}
 		return false, err
 	}
 	return true, nil
@@ -131,7 +157,7 @@ func readLocalSource(path string) ([]byte, error) {
 	if !info.Mode().IsRegular() {
 		return nil, errors.New("expected a regular file")
 	}
-	file, err := os.Open(path)
+	file, err := openLocalSource(path)
 	if err != nil {
 		return nil, err
 	}
@@ -140,7 +166,7 @@ func readLocalSource(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !os.SameFile(info, opened) {
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, errors.New("file changed while opening")
 	}
 	source, err := io.ReadAll(io.LimitReader(file, maxSourceBytes+1))

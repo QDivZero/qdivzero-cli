@@ -35,7 +35,9 @@ func New(deps *commands.Deps) *cobra.Command {
 			if forceReload && len(args) == 2 {
 				return errors.New("custom dev: --force-reload uses the active remote source; omit the local file")
 			}
-			token, err := readDevToken(deps.Stdin, deps.Stderr)
+			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
+			defer stop()
+			token, err := readDevToken(ctx, deps.Stdin, deps.Stderr)
 			if err != nil {
 				return fmt.Errorf("custom dev: %w", err)
 			}
@@ -47,15 +49,16 @@ func New(deps *commands.Deps) *cobra.Command {
 			out := devOutput{stdout: deps.Stdout, stderr: deps.Stderr, json: jsonMode}
 			api := newDevAPI(deps.BaseURL, deployment.String(), token)
 
-			ctx, stop := signal.NotifyContext(cmd.Context(), os.Interrupt)
-			defer stop()
 			if forceReload {
 				err = api.forceReload(ctx, out)
 			} else {
 				err = api.watch(ctx, path, out)
 			}
 			if errors.Is(err, context.Canceled) {
-				return out.emit("stopped", "Stopped locally; the deployment and any remote reload continue.", "")
+				if forceReload {
+					return fmt.Errorf("custom dev: setup was not confirmed; the reload may still be running: %w", err)
+				}
+				return out.emit("stopped", "Stopped watching; the deployment stays running.", "")
 			}
 			if err != nil {
 				return fmt.Errorf("custom dev: %w", err)
@@ -69,7 +72,7 @@ func New(deps *commands.Deps) *cobra.Command {
 	return root
 }
 
-func readDevToken(input io.Reader, diagnostics io.Writer) (string, error) {
+func readDevToken(ctx context.Context, input io.Reader, diagnostics io.Writer) (string, error) {
 	if token := strings.TrimSpace(os.Getenv("QDIV0_DEV_TOKEN")); token != "" {
 		return token, nil
 	}
@@ -77,17 +80,60 @@ func readDevToken(input io.Reader, diagnostics io.Writer) (string, error) {
 	if !ok || !term.IsTerminal(int(terminal.Fd())) {
 		return "", errors.New("set QDIV0_DEV_TOKEN for non-interactive use")
 	}
-	fmt.Fprint(diagnostics, "QDivZero Dev token: ")
-	raw, err := term.ReadPassword(int(terminal.Fd()))
-	fmt.Fprintln(diagnostics)
+	raw, err := promptDevToken(ctx, terminal, diagnostics)
 	if err != nil {
 		return "", fmt.Errorf("read Dev token: %w", err)
 	}
-	token := strings.TrimSpace(string(raw))
+	token := strings.TrimSpace(raw)
 	if token == "" {
 		return "", errors.New("Dev token is required")
 	}
 	return token, nil
+}
+
+func promptDevToken(ctx context.Context, input *os.File, diagnostics io.Writer) (token string, err error) {
+	if err := ctx.Err(); err != nil {
+		return "", err
+	}
+	fd := int(input.Fd())
+	state, err := term.MakeRaw(fd)
+	if err != nil {
+		return "", err
+	}
+	defer func() {
+		err = errors.Join(err, term.Restore(fd, state))
+		if err != nil {
+			fmt.Fprintln(diagnostics)
+		}
+	}()
+
+	// Own the terminal mode outside the read so an interrupt can restore it
+	// even while the read is blocked waiting for console input.
+	console := term.NewTerminal(struct {
+		io.Reader
+		io.Writer
+	}{input, diagnostics}, "")
+	type result struct {
+		value string
+		err   error
+	}
+	done := make(chan result, 1)
+	go func() {
+		value, err := console.ReadPassword("QDivZero Dev token: ")
+		done <- result{value, err}
+	}()
+	select {
+	case <-ctx.Done():
+		return "", ctx.Err()
+	case answer := <-done:
+		if errors.Is(answer.err, term.ErrPasteIndicator) {
+			return answer.value, nil
+		}
+		if errors.Is(answer.err, io.EOF) {
+			return "", errors.New("Dev token entry canceled")
+		}
+		return answer.value, answer.err
+	}
 }
 
 type devOutput struct {
